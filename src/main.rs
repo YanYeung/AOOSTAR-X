@@ -6,13 +6,15 @@ mod power_tray;
 mod proto_hook_recv;
 mod proto_serial;
 mod protocol;
+mod quota;
 mod renderer;
 mod sys_metrics;
 
 use agent_state::{AgentDisplayState, MonitorState};
 use config::{
-    DEFAULT_UDP_PORT, FULL_FRAME_DEADLINE_MS, RENDER_DEBOUNCE_MS, STDIN_TIMEOUT_MS,
-    SYS_METRICS_INTERVAL_MS, WRITE_TIMEOUT_MS,
+    DEFAULT_UDP_PORT, FULL_FRAME_DEADLINE_MS, QUOTA_AGY_EVENT_COOLDOWN_MS,
+    QUOTA_AGY_POLL_INTERVAL_MS, QUOTA_CODEX_EVENT_COOLDOWN_MS, QUOTA_CODEX_POLL_INTERVAL_MS,
+    RENDER_DEBOUNCE_MS, STDIN_TIMEOUT_MS, SYS_METRICS_INTERVAL_MS, WRITE_TIMEOUT_MS,
 };
 use hook_client::{run_hook_client, HookClientConfig};
 use hook_contract::{validate_udp_event, HookSource, NormalizedHookEvent, StdoutPolicy, StdoutVariant, MAX_UDP_PACKET_BYTES};
@@ -23,6 +25,7 @@ use protocol::{
     resolve_port, run_serial_worker, send_frame_blocks_batched, LatestFrameMailbox, SerialControl,
     SerialPort,
 };
+use quota::{fetch_antigravity_quota, fetch_codex_quota, now_unix_secs, QuotaSnapshot};
 use renderer::{
     build_demo_snapshot, pixmap_to_rgb565_le, render_dashboard, render_test_pattern_pixmap,
     save_pixmap_png, FontBank, RenderSnapshot,
@@ -101,6 +104,10 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
 
     let shared_sys = Arc::new(Mutex::new(SysMetricsSampler::new().sample()));
     let sys_dirty = Arc::new(AtomicBool::new(true));
+    let shared_quota = Arc::new(Mutex::new(QuotaSnapshot::default()));
+    let quota_dirty = Arc::new(AtomicBool::new(false));
+    let agy_quota_req = Arc::new(AtomicBool::new(false));
+    let codex_quota_req = Arc::new(AtomicBool::new(false));
     let udp_accepted = Arc::new(AtomicU64::new(0));
     let frames_rendered = Arc::new(AtomicU64::new(0));
     let final_states = Arc::new(Mutex::new((
@@ -165,11 +172,108 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
         }
     });
 
+    // T_QUOTA: Low-frequency background quota collector (Codex local JSONL + Antigravity CLI)
+    let quota_shutdown = Arc::clone(&shutdown_flag);
+    let quota_store = Arc::clone(&shared_quota);
+    let quota_dirty_flag = Arc::clone(&quota_dirty);
+    let quota_agy_req = Arc::clone(&agy_quota_req);
+    let quota_codex_req = Arc::clone(&codex_quota_req);
+    let t_quota = std::thread::spawn(move || {
+        let mut last_codex_poll: Option<Instant> = None;
+        let mut last_agy_poll: Option<Instant> = None;
+        let mut current = QuotaSnapshot::default();
+
+        while !quota_shutdown.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            let mut changed = false;
+
+            let codex_due = match last_codex_poll {
+                None => true,
+                Some(t) => {
+                    t.elapsed() >= Duration::from_millis(QUOTA_CODEX_POLL_INTERVAL_MS)
+                        || (quota_codex_req.load(Ordering::Acquire)
+                            && t.elapsed() >= Duration::from_millis(QUOTA_CODEX_EVENT_COOLDOWN_MS))
+                }
+            };
+            if codex_due {
+                quota_codex_req.store(false, Ordering::Release);
+                last_codex_poll = Some(now);
+                if let Some(q) = fetch_codex_quota(now_unix_secs()) {
+                    if current.codex != q {
+                        current.codex = q;
+                        changed = true;
+                    }
+                }
+            }
+
+            if changed {
+                if let Ok(mut g) = quota_store.lock() {
+                    *g = current.clone();
+                }
+                quota_dirty_flag.store(true, Ordering::Release);
+                changed = false;
+            }
+
+            if quota_shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let agy_due = match last_agy_poll {
+                None => true,
+                Some(t) => {
+                    t.elapsed() >= Duration::from_millis(QUOTA_AGY_POLL_INTERVAL_MS)
+                        || (quota_agy_req.load(Ordering::Acquire)
+                            && t.elapsed() >= Duration::from_millis(QUOTA_AGY_EVENT_COOLDOWN_MS))
+                }
+            };
+            if agy_due {
+                quota_agy_req.store(false, Ordering::Release);
+                last_agy_poll = Some(Instant::now());
+                match fetch_antigravity_quota(&quota_shutdown) {
+                    Ok(q) => {
+                        if current.antigravity != q {
+                            current.antigravity = q;
+                            changed = true;
+                        }
+                    }
+                    Err(_) => {
+                        if (current.antigravity.five_hour.is_some()
+                            || current.antigravity.weekly.is_some())
+                            && !current.antigravity.stale
+                        {
+                            current.antigravity.stale = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            if changed {
+                if let Ok(mut g) = quota_store.lock() {
+                    *g = current.clone();
+                }
+                quota_dirty_flag.store(true, Ordering::Release);
+            }
+
+            // Sleep in short slices so shutdown exits promptly
+            for _ in 0..5 {
+                if quota_shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    });
+
     // T_STATE: State machine + 90ms debounce + 960x376 renderer
     let state_shutdown = Arc::clone(&shutdown_flag);
     let state_pipe = Arc::clone(&pipeline);
     let state_sys = Arc::clone(&shared_sys);
     let state_sys_dirty = Arc::clone(&sys_dirty);
+    let state_quota = Arc::clone(&shared_quota);
+    let state_quota_dirty = Arc::clone(&quota_dirty);
+    let state_agy_req = Arc::clone(&agy_quota_req);
+    let state_codex_req = Arc::clone(&codex_quota_req);
     let state_ctrl = Arc::clone(&control);
     let state_mailbox = Arc::clone(&mailbox);
     let state_frames = Arc::clone(&frames_rendered);
@@ -194,10 +298,27 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
                 pending_event_since = Some(now);
             }
 
+            let note_quota_trigger = |ev: &NormalizedHookEvent| match ev.source {
+                HookSource::Antigravity => {
+                    if ev.event.eq_ignore_ascii_case("Stop") {
+                        state_agy_req.store(true, Ordering::Release);
+                    }
+                }
+                HookSource::Codex => {
+                    if ev.event.eq_ignore_ascii_case("Stop")
+                        || ev.event.eq_ignore_ascii_case("PostToolUse")
+                    {
+                        state_codex_req.store(true, Ordering::Release);
+                    }
+                }
+            };
+
             match rx.recv_timeout(Duration::from_millis(35)) {
                 Ok(ev) => {
+                    note_quota_trigger(&ev);
                     mon.apply_event(&ev, Instant::now());
                     while let Ok(more) = rx.try_recv() {
+                        note_quota_trigger(&more);
                         mon.apply_event(&more, Instant::now());
                     }
                     if pending_event_since.is_none() {
@@ -209,11 +330,12 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
             }
 
             let sys_changed = state_sys_dirty.swap(false, Ordering::AcqRel);
+            let quota_changed = state_quota_dirty.swap(false, Ordering::AcqRel);
             let debounce_ready = pending_event_since
                 .map(|t| t.elapsed() >= Duration::from_millis(RENDER_DEBOUNCE_MS))
                 .unwrap_or(false);
 
-            if first_frame || sys_changed || debounce_ready {
+            if first_frame || sys_changed || quota_changed || debounce_ready {
                 first_frame = false;
                 pending_event_since = None;
                 let now_r = Instant::now();
@@ -221,10 +343,15 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
                     .lock()
                     .map(|g| g.clone())
                     .unwrap_or_default();
+                let quota_snap: QuotaSnapshot = state_quota
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 let render_snap = RenderSnapshot {
                     sys: sys_snap,
                     codex: mon.codex.render_summary(now_r),
                     antigravity: mon.antigravity.render_summary(now_r),
+                    quota: quota_snap,
                     serial_connected: state_ctrl.connected.load(Ordering::Acquire),
                 };
                 if let Ok(mut st) = state_final.lock() {
@@ -259,6 +386,7 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     control.shutdown();
     let _ = t_ser.join();
     let _ = t_state.join();
+    let _ = t_quota.join();
     let _ = t_sys.join();
     let _ = t_udp.join();
 

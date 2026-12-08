@@ -3,6 +3,7 @@ use crate::config::{
     BOLD_FONTS, FRAME_BYTES, REGULAR_FONTS, SCREEN_HEIGHT, SCREEN_WIDTH,
 };
 use crate::protocol::{build_test_pattern_rgb, rgb888_to_rgb565_le};
+use crate::quota::{AgentQuota, QuotaBucket, QuotaSnapshot};
 use crate::sys_metrics::SysMetricsSnapshot;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use std::ffi::c_void;
@@ -167,6 +168,7 @@ pub struct RenderSnapshot {
     pub sys: SysMetricsSnapshot,
     pub codex: AgentRenderSummary,
     pub antigravity: AgentRenderSummary,
+    pub quota: QuotaSnapshot,
     pub serial_connected: bool,
 }
 
@@ -201,6 +203,16 @@ fn metric_bar_color(pct: f32) -> Rgb {
         ACCENT_AMBER
     } else {
         ACCENT_BLUE
+    }
+}
+
+fn quota_remaining_color(remaining_pct: f32) -> Rgb {
+    if remaining_pct < 20.0 {
+        ACCENT_RED
+    } else if remaining_pct < 50.0 {
+        ACCENT_AMBER
+    } else {
+        ACCENT_GREEN
     }
 }
 
@@ -575,12 +587,74 @@ fn draw_text(
     }
 }
 
+fn draw_quota_slot(
+    pixmap: &mut Pixmap,
+    fonts: &FontBank,
+    label: &str,
+    bucket: Option<QuotaBucket>,
+    stale: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+) {
+    // Inline layout: [5H 28px] [bar h=14] [100% 28px]
+    let label_w = 40.0;
+    let val_slot_w = 72.0;
+    let gap = 6.0;
+    let bar_x = x + label_w + gap;
+    let bar_w = (w - label_w - val_slot_w - gap * 2.0).max(40.0);
+    let bar_y = y + 10.0;
+
+    draw_text(pixmap, fonts, true, label, x, y, 28.0, TEXT_FOOTER, label_w);
+    match bucket {
+        Some(b) => {
+            let pct = b.remaining_pct.clamp(0.0, 100.0);
+            let color = quota_remaining_color(pct);
+            let val_text = if stale {
+                format!("{:.0}%*", pct.round())
+            } else {
+                format!("{:.0}%", pct.round())
+            };
+            draw_progress_bar(pixmap, bar_x, bar_y, bar_w, 14.0, pct, color);
+            let val_w = measure_text_width(fonts.bold_font().as_ref(), &val_text, 28.0);
+            draw_text(
+                pixmap,
+                fonts,
+                true,
+                &val_text,
+                (x + w - val_w).max(bar_x + bar_w + gap),
+                y,
+                28.0,
+                if stale { TEXT_FOOTER } else { color },
+                val_slot_w,
+            );
+        }
+        None => {
+            draw_progress_bar(pixmap, bar_x, bar_y, bar_w, 14.0, 0.0, ACCENT_GRAY);
+            let val_text = "--";
+            let val_w = measure_text_width(fonts.bold_font().as_ref(), val_text, 28.0);
+            draw_text(
+                pixmap,
+                fonts,
+                true,
+                val_text,
+                (x + w - val_w).max(bar_x + bar_w + gap),
+                y,
+                28.0,
+                TEXT_FOOTER,
+                val_slot_w,
+            );
+        }
+    }
+}
+
 fn draw_agent_card(
     pixmap: &mut Pixmap,
     fonts: &FontBank,
     title: &str,
     is_codex: bool,
     summary: &AgentRenderSummary,
+    quota: &AgentQuota,
     x: f32,
     y: f32,
     w: f32,
@@ -591,7 +665,7 @@ fn draw_agent_card(
     let (badge_label, accent) = state_visuals(summary.display_state);
 
     // Left 8px status indicator bar
-    draw_rounded_rect_fill(pixmap, x + 2.0, y + 12.0, 8.0, h - 24.0, 4.0, accent.to_color(255));
+    draw_rounded_rect_fill(pixmap, x + 2.0, y + 10.0, 8.0, h - 20.0, 4.0, accent.to_color(255));
 
     // Title
     draw_text(
@@ -599,31 +673,31 @@ fn draw_agent_card(
         fonts,
         true,
         title,
-        x + 24.0,
-        y + 14.0,
+        x + 22.0,
+        y + 8.0,
         38.0,
         TEXT_PRIMARY,
-        290.0,
+        300.0,
     );
 
     // Status pill on top right
     let font_bold = fonts.bold_font();
     let pill_text_w = measure_text_width(font_bold.as_ref(), badge_label, 24.0);
-    let pill_w = (pill_text_w + 34.0).clamp(110.0, 260.0);
-    let pill_x = x + w - 18.0 - pill_w;
-    let pill_y = y + 16.0;
-    draw_rounded_rect_fill(pixmap, pill_x, pill_y, pill_w, 40.0, 20.0, accent.to_color(48));
-    draw_rounded_rect_stroke(pixmap, pill_x, pill_y, pill_w, 40.0, 20.0, accent.to_color(210), 1.5);
+    let pill_w = (pill_text_w + 32.0).clamp(110.0, 260.0);
+    let pill_x = x + w - 14.0 - pill_w;
+    let pill_y = y + 9.0;
+    draw_rounded_rect_fill(pixmap, pill_x, pill_y, pill_w, 38.0, 19.0, accent.to_color(48));
+    draw_rounded_rect_stroke(pixmap, pill_x, pill_y, pill_w, 38.0, 19.0, accent.to_color(210), 1.5);
     draw_text(
         pixmap,
         fonts,
         true,
         badge_label,
-        pill_x + 17.0,
-        pill_y + 5.0,
+        pill_x + 16.0,
+        pill_y + 4.0,
         24.0,
         accent,
-        pill_w - 30.0,
+        pill_w - 28.0,
     );
 
     // Primary detail line
@@ -668,17 +742,44 @@ fn draw_agent_card(
         fonts,
         true,
         &detail,
-        x + 24.0,
-        y + 68.0,
-        32.0,
+        x + 22.0,
+        y + 52.0,
+        30.0,
         detail_color,
-        w - 42.0,
+        w - 36.0,
+    );
+
+    // 5H / 1W Remaining Quota Bars (inline large typography)
+    let quota_x = x + 22.0;
+    let quota_y = y + 92.0;
+    let quota_total_w = w - 36.0;
+    let quota_gap = 26.0;
+    let slot_w = (quota_total_w - quota_gap) * 0.5;
+    draw_quota_slot(
+        pixmap,
+        fonts,
+        "5H",
+        quota.five_hour,
+        quota.stale,
+        quota_x,
+        quota_y,
+        slot_w,
+    );
+    draw_quota_slot(
+        pixmap,
+        fonts,
+        "1W",
+        quota.weekly,
+        quota.stale,
+        quota_x + slot_w + quota_gap,
+        quota_y,
+        slot_w,
     );
 
     // Subtle divider line
     let mut div_pb = PathBuilder::new();
-    div_pb.move_to(x + 24.0, y + h - 46.0);
-    div_pb.line_to(x + w - 18.0, y + h - 46.0);
+    div_pb.move_to(x + 22.0, y + h - 45.0);
+    div_pb.line_to(x + w - 14.0, y + h - 45.0);
     if let Some(dp) = div_pb.finish() {
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(48, 54, 61, 180));
@@ -705,11 +806,11 @@ fn draw_agent_card(
         fonts,
         false,
         &footer,
-        x + 24.0,
-        y + h - 36.0,
-        22.0,
+        x + 22.0,
+        y + h - 37.0,
+        24.0,
         TEXT_FOOTER,
-        w - 42.0,
+        w - 36.0,
     );
 }
 
@@ -719,30 +820,30 @@ pub fn render_dashboard(fonts: &FontBank, snap: &RenderSnapshot) -> Pixmap {
     // Must fill opaque background first so premultiplied RGB stays alpha=255
     pixmap.fill(BG_MAIN.to_color(255));
 
-    // Left Column (320 x 356 at x=10, y=10)
-    // 1) Clock & Serial Status Card (10, 10, 320, 96)
-    draw_card(&mut pixmap, 10.0, 10.0, 320.0, 96.0);
+    // Left Column (316 x 364 at x=6, y=6)
+    // 1) Clock & Serial Status Card (6, 6, 316, 100)
+    draw_card(&mut pixmap, 6.0, 6.0, 316.0, 100.0);
     draw_text(
         &mut pixmap,
         fonts,
         true,
         &snap.sys.time_hhmmss,
-        24.0,
-        14.0,
-        52.0,
+        16.0,
+        8.0,
+        56.0,
         TEXT_PRIMARY,
-        224.0,
+        226.0,
     );
     draw_text(
         &mut pixmap,
         fonts,
         false,
         &snap.sys.date_weekday,
-        24.0,
-        71.0,
-        22.0,
+        16.0,
+        68.0,
+        26.0,
         TEXT_FOOTER,
-        290.0,
+        296.0,
     );
     let ser_color = if snap.serial_connected {
         ACCENT_GREEN
@@ -750,53 +851,53 @@ pub fn render_dashboard(fonts: &FontBank, snap: &RenderSnapshot) -> Pixmap {
         ACCENT_GRAY
     };
     let ser_label = if snap.serial_connected { "在线" } else { "重连" };
-    draw_rounded_rect_fill(&mut pixmap, 252.0, 29.0, 12.0, 12.0, 6.0, ser_color.to_color(255));
+    draw_rounded_rect_fill(&mut pixmap, 246.0, 29.0, 12.0, 12.0, 6.0, ser_color.to_color(255));
     draw_text(
         &mut pixmap,
         fonts,
         false,
         ser_label,
-        270.0,
+        263.0,
+        21.0,
         22.0,
-        18.0,
         TEXT_FOOTER,
         54.0,
     );
 
-    // 2) CPU Card (10, 116, 320, 134)
-    draw_card(&mut pixmap, 10.0, 116.0, 320.0, 134.0);
-    draw_text(&mut pixmap, fonts, true, "CPU", 24.0, 124.0, 28.0, TEXT_FOOTER, 110.0);
+    // 2) CPU Card (6, 112, 316, 138)
+    draw_card(&mut pixmap, 6.0, 112.0, 316.0, 138.0);
+    draw_text(&mut pixmap, fonts, true, "CPU", 16.0, 118.0, 32.0, TEXT_FOOTER, 110.0);
     let cpu_str = format!("{:.1}%", snap.sys.cpu_percent);
     let cpu_color = metric_bar_color(snap.sys.cpu_percent);
-    let cpu_w = measure_text_width(fonts.bold_font().as_ref(), &cpu_str, 36.0);
+    let cpu_w = measure_text_width(fonts.bold_font().as_ref(), &cpu_str, 42.0);
     draw_text(
         &mut pixmap,
         fonts,
         true,
         &cpu_str,
-        (316.0 - cpu_w).max(145.0),
-        118.0,
-        36.0,
+        (310.0 - cpu_w).max(135.0),
+        112.0,
+        42.0,
         cpu_color,
         175.0,
     );
-    draw_progress_bar(&mut pixmap, 24.0, 164.0, 292.0, 12.0, snap.sys.cpu_percent, cpu_color);
-    draw_cpu_sparkline(&mut pixmap, 24.0, 184.0, 292.0, 56.0, &snap.sys.cpu_history);
+    draw_progress_bar(&mut pixmap, 16.0, 162.0, 296.0, 14.0, snap.sys.cpu_percent, cpu_color);
+    draw_cpu_sparkline(&mut pixmap, 16.0, 184.0, 296.0, 58.0, &snap.sys.cpu_history);
 
-    // 3) Memory Card (10, 260, 320, 106)
-    draw_card(&mut pixmap, 10.0, 260.0, 320.0, 106.0);
-    draw_text(&mut pixmap, fonts, true, "内存", 24.0, 268.0, 28.0, TEXT_FOOTER, 110.0);
+    // 3) Memory Card (6, 256, 316, 114)
+    draw_card(&mut pixmap, 6.0, 256.0, 316.0, 114.0);
+    draw_text(&mut pixmap, fonts, true, "内存", 16.0, 262.0, 32.0, TEXT_FOOTER, 110.0);
     let mem_str = format!("{:.1}%", snap.sys.mem_percent);
     let mem_color = metric_bar_color(snap.sys.mem_percent);
-    let mem_w = measure_text_width(fonts.bold_font().as_ref(), &mem_str, 36.0);
+    let mem_w = measure_text_width(fonts.bold_font().as_ref(), &mem_str, 42.0);
     draw_text(
         &mut pixmap,
         fonts,
         true,
         &mem_str,
-        (316.0 - mem_w).max(145.0),
-        262.0,
-        36.0,
+        (310.0 - mem_w).max(135.0),
+        256.0,
+        42.0,
         mem_color,
         175.0,
     );
@@ -804,20 +905,21 @@ pub fn render_dashboard(fonts: &FontBank, snap: &RenderSnapshot) -> Pixmap {
         "{:.1} / {:.1} GB",
         snap.sys.mem_used_gb, snap.sys.mem_total_gb
     );
-    draw_text(&mut pixmap, fonts, true, &gb_str, 24.0, 306.0, 24.0, TEXT_PRIMARY, 292.0);
-    draw_progress_bar(&mut pixmap, 24.0, 342.0, 292.0, 12.0, snap.sys.mem_percent, mem_color);
+    draw_text(&mut pixmap, fonts, true, &gb_str, 16.0, 306.0, 28.0, TEXT_PRIMARY, 296.0);
+    draw_progress_bar(&mut pixmap, 16.0, 346.0, 296.0, 14.0, snap.sys.mem_percent, mem_color);
 
-    // Right Column (610 x 356 at x=340, y=10): two 610x173 cards
+    // Right Column (626 x 364 at x=328, y=6): two 626x179 cards
     draw_agent_card(
         &mut pixmap,
         fonts,
         "Codex",
         true,
         &snap.codex,
-        340.0,
-        10.0,
-        610.0,
-        173.0,
+        &snap.quota.codex,
+        328.0,
+        6.0,
+        626.0,
+        179.0,
     );
     draw_agent_card(
         &mut pixmap,
@@ -825,10 +927,11 @@ pub fn render_dashboard(fonts: &FontBank, snap: &RenderSnapshot) -> Pixmap {
         "Antigravity",
         false,
         &snap.antigravity,
-        340.0,
-        193.0,
-        610.0,
-        173.0,
+        &snap.quota.antigravity,
+        328.0,
+        191.0,
+        626.0,
+        179.0,
     );
 
     pixmap
@@ -907,6 +1010,30 @@ pub fn build_demo_snapshot() -> RenderSnapshot {
             project: Some("AOOSTAR-X".to_string()),
             active_sessions: 1,
             secs_since_event: Some(1),
+        },
+        quota: QuotaSnapshot {
+            codex: AgentQuota {
+                five_hour: Some(QuotaBucket {
+                    remaining_pct: 82.0,
+                    reset_unix_secs: None,
+                }),
+                weekly: Some(QuotaBucket {
+                    remaining_pct: 57.0,
+                    reset_unix_secs: None,
+                }),
+                stale: false,
+            },
+            antigravity: AgentQuota {
+                five_hour: Some(QuotaBucket {
+                    remaining_pct: 24.0,
+                    reset_unix_secs: None,
+                }),
+                weekly: Some(QuotaBucket {
+                    remaining_pct: 44.0,
+                    reset_unix_secs: None,
+                }),
+                stale: false,
+            },
         },
         serial_connected: true,
     }
