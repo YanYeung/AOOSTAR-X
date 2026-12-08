@@ -1,0 +1,57 @@
+{
+  "aoostar-screen": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"C:\\Path\\To\\aoostar-screen.exe\" hook --source antigravity --event SessionStart",
+        "timeout": 3
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"C:\\Path\\To\\aoostar-screen.exe\" hook --source antigravity --event PreInvocation",
+        "timeout": 3
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "\"C:\\Path\\To\\aoostar-screen.exe\" hook --source antigravity --event PostInvocation",
+        "timeout": 3
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"C:\\Path\\To\\aoostar-screen.exe\" hook --source antigravity --event PreToolUse",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"C:\\Path\\To\\aoostar-screen.exe\" hook --source antigravity --event PostToolUse",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "\"C:\\Path\\To\\aoostar-screen.exe\" hook --source antigravity --event Stop",
+        "timeout": 3
+      }
+    ]
+  }
+}
