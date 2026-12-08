@@ -19,6 +19,11 @@ pub const STDIN_MAX_BYTES: usize = 65_536;
 pub const EVENT_QUEUE_CAP: usize = 256;
 pub const RENDER_DEBOUNCE_MS: u64 = 90;
 pub const SYS_METRICS_INTERVAL_MS: u64 = 1_000;
+pub const QUOTA_AGY_POLL_INTERVAL_MS: u64 = 180_000;
+pub const QUOTA_AGY_EVENT_COOLDOWN_MS: u64 = 60_000;
+pub const QUOTA_AGY_CMD_TIMEOUT_MS: u64 = 20_000;
+pub const QUOTA_CODEX_POLL_INTERVAL_MS: u64 = 15_000;
+pub const QUOTA_CODEX_EVENT_COOLDOWN_MS: u64 = 3_000;
 
 pub const SINGLE_INSTANCE_MUTEX: &str = "Local\\AoostarAgentScreenMutex";
 

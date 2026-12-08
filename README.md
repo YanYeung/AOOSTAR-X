@@ -128,9 +128,10 @@ aoostar-screen.exe proto-serial test-pattern --port COM3
 │   ├── antigravity-hooks.json  # Antigravity 全局 Hook 模板
 │   └── codex-hooks.json        # Codex 全局 Hook 模板
 └── src/
-    ├── main.rs                 # CLI 入口与多线程管线编排 (T_UDP / T_SYS / T_STATE / T_SER)
-    ├── config.rs               # 屏幕尺寸、超时、队列上限与字体回退路径常量
+    ├── main.rs                 # CLI 入口与多线程管线编排 (T_UDP / T_SYS / T_QUOTA / T_STATE / T_SER)
+    ├── config.rs               # 屏幕尺寸、超时、轮询周期、队列上限与字体回退路径常量
     ├── protocol.rs             # USB CDC 串口枚举、握手、块编码与差分/抢占发送工人
+    ├── quota.rs                # Antigravity CLI 与 Codex 本地会话日志 5H/1W 余量采集器
     ├── sys_metrics.rs          # Win32 CPU、内存、本地时间采样与 60s 历史环形缓冲
     ├── renderer.rs             # 960×376 仪表盘渲染、RGB565 转换与 MapViewOfFile 字体加载
     ├── hook_contract.rs        # Codex / Antigravity 输入解析、脱敏摘要与 stdout 策略
